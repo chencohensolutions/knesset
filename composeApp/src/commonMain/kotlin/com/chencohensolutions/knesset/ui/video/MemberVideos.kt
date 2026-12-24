@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -16,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.DownloadDone
+import androidx.compose.material.icons.outlined.VideocamOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -39,6 +41,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -53,6 +57,7 @@ import com.chencohensolutions.knesset.core.odata.ODataQuery
 import com.chencohensolutions.knesset.core.paging.PageResult
 import com.chencohensolutions.knesset.core.paging.Pager
 import com.chencohensolutions.knesset.core.platform.UrlOpener
+import com.chencohensolutions.knesset.data.dto.CmtSessionItemDto
 import com.chencohensolutions.knesset.data.dto.CommitteeSessionDto
 import com.chencohensolutions.knesset.data.dto.PersonDto
 import com.chencohensolutions.knesset.data.dto.PersonToPositionDto
@@ -67,6 +72,7 @@ import com.chencohensolutions.knesset.data.video.KnessetVodSource
 import com.chencohensolutions.knesset.data.video.VideoLinkSource
 import com.chencohensolutions.knesset.domain.People
 import com.chencohensolutions.knesset.resources.*
+import com.chencohensolutions.knesset.ui.CommitteeSessionRoute
 import com.chencohensolutions.knesset.ui.LocalNav
 import com.chencohensolutions.knesset.ui.MemberVideosRoute
 import com.chencohensolutions.knesset.ui.SittingRoute
@@ -90,7 +96,7 @@ import kotlin.time.Instant
 /** A committee the member sat on, with the membership dates that bound its sessions. */
 data class Membership(val committeeId: Int, val committeeName: String, val start: Instant?, val end: Instant?)
 
-data class VideoRow(val sessionId: Int, val committee: String, val at: Instant?, val firstItem: String?, val items: List<String>)
+data class VideoRow(val sessionId: Int, val committee: String, val at: Instant?)
 
 object MemberVideoLogic {
     /** Committee memberships of a person, optionally limited to one Knesset (plan section 8). */
@@ -115,8 +121,31 @@ object MemberVideoLogic {
     fun inMembership(memberships: List<Membership>, committeeId: Int?, at: Instant?): Boolean =
         memberships.any { m -> m.committeeId == committeeId && (at == null || ((m.start == null || at >= m.start) && (m.end == null || at <= m.end))) }
 
+    /**
+     * One page of sessions, without their agenda: with `KNS_CmtSessionItem` expanded the server took 24-30 s for a
+     * Knesset 26 member (0.3 s without, measured 2026-12-24) and the app gives up at 20 s. See [agenda].
+     */
+    fun sessionQuery(filter: String, top: Int, skip: Int) = ODataQuery("KNS_CommitteeSession").apply {
+        filter(filter); orderBy = "StartDate desc,Id desc"; this.top = top; this.skip = skip
+        select = listOf("Id", "CommitteeID", "StartDate")
+        expand = listOf("KNS_Committee(\$select=Id,Name)")
+    }
+
+    /** Agenda item names by session id, in agenda order. A failed chunk only leaves its sessions out. */
+    suspend fun agenda(loader: Loader, sessionIds: List<Int>): Map<Int, List<String>> =
+        sessionIds.distinct().chunked(20).flatMap { chunk ->
+            loader.optional {
+                all(ODataQuery("KNS_CmtSessionItem").apply {
+                    filter(F.anyOf("CommitteeSessionID", chunk)); orderBy = "Ordinal,Id"; select = listOf("Id", "CommitteeSessionID", "Name", "Ordinal")
+                }, CmtSessionItemDto.serializer(), Ttl.DETAIL)
+            }.orEmpty()
+        }.filter { it.committeeSessionID != null && it.name != null }.groupBy({ it.committeeSessionID!! }, { it.name!! })
+
     const val MAX_COMMITTEES = 20
 }
+
+/** What a row may say about its video. [UNKNOWN] when the check failed: no icon, and tapping still tries. */
+enum class VideoAvailability { AVAILABLE, NONE, UNKNOWN }
 
 data class MemberVideosState(
     val name: String = "",
@@ -125,6 +154,10 @@ data class MemberVideosState(
     val query: String = "",
     val error: KnessetError? = null,
     val sittings: List<Pair<Int, String>>? = null,
+    /** Sessions checked so far; a session that is not here is still being checked. */
+    val videos: Map<Int, VideoAvailability> = emptyMap(),
+    /** Agenda item names by session, filled in after the sessions show. */
+    val agendas: Map<Int, List<String>> = emptyMap(),
 )
 
 class MemberVideosViewModel(
@@ -132,6 +165,7 @@ class MemberVideosViewModel(
     private val api: Api,
     private val vod: KnessetVodSource,
     private val ctx: KnessetContext,
+    private val source: VideoLinkSource,
 ) : ViewModel() {
     private val _state = MutableStateFlow(MemberVideosState())
     val state: StateFlow<MemberVideosState> = _state.asStateFlow()
@@ -140,18 +174,17 @@ class MemberVideosViewModel(
     val pager = Pager<VideoRow>(viewModelScope, pageSize = 100) { skip, top, _, force ->
         val s = _state.value
         val filter = MemberVideoLogic.sessionFilter(s.memberships.orEmpty(), Clock.System.now(), s.committee) ?: return@Pager PageResult(emptyList())
-        val q = ODataQuery("KNS_CommitteeSession").apply {
-            filter(filter); orderBy = "StartDate desc,Id desc"; this.top = top; this.skip = skip
-            select = listOf("Id", "CommitteeID", "StartDate")
-            expand = listOf("KNS_Committee(\$select=Id,Name)", "KNS_CmtSessionItem(\$select=Id,Name,Ordinal)")
-        }
-        val page = api.page(q, CommitteeSessionDto.serializer(), Ttl.DETAIL, if (force) FetchMode.FORCE else FetchMode.NORMAL)
+        val page = api.page(MemberVideoLogic.sessionQuery(filter, top, skip), CommitteeSessionDto.serializer(), Ttl.DETAIL, if (force) FetchMode.FORCE else FetchMode.NORMAL)
         val withBroadcast = vod.withBroadcastRow(page.rows.map { it.id })
         // Keep the raw page size so the pager knows whether more pages exist.
         val rows = page.rows.map { r ->
-            val items = r.cmtSessionItem.sortedBy { it.ordinal ?: Int.MAX_VALUE }.mapNotNull { it.name }
             val keep = r.id in withBroadcast && MemberVideoLogic.inMembership(s.memberships.orEmpty(), r.committeeID, r.startDate)
-            VideoRow(r.id, r.committee?.name?.trim() ?: "#${r.committeeID}", r.startDate, items.firstOrNull(), items) to keep
+            VideoRow(r.id, r.committee?.name?.trim() ?: "#${r.committeeID}", r.startDate) to keep
+        }
+        val shown = rows.filter { it.second }.map { it.first.sessionId }
+        viewModelScope.launch {
+            val agendas = MemberVideoLogic.agenda(Loader(api, if (force) FetchMode.FORCE else FetchMode.NORMAL), shown)
+            _state.update { it.copy(agendas = it.agendas + agendas) }
         }
         PageResult(rows.filter { it.second }.map { it.first } + List(rows.count { !it.second }) { PLACEHOLDER }, null, page.offline)
     }
@@ -168,6 +201,18 @@ class MemberVideosViewModel(
                 _state.update { it.copy(error = e) }
             }
         }
+    }
+
+    /** Finds out whether a row on screen has a video. Runs in the row, so scrolling past it drops the question. */
+    suspend fun checkVideo(row: VideoRow) {
+        val known = _state.value.videos[row.sessionId]
+        if (known == VideoAvailability.AVAILABLE || known == VideoAvailability.NONE) return
+        val found = when (source.hasCommitteeVideo(row.sessionId, row.committee, row.at)) {
+            true -> VideoAvailability.AVAILABLE
+            false -> VideoAvailability.NONE
+            null -> VideoAvailability.UNKNOWN
+        }
+        _state.update { it.copy(videos = it.videos + (row.sessionId to found)) }
     }
 
     fun setCommittee(id: Int?) { _state.update { it.copy(committee = id) }; pager.refresh() }
@@ -193,7 +238,7 @@ class MemberVideosViewModel(
 
     companion object {
         /** Stands in for rows without a broadcast so page sizes stay intact; never shown. */
-        val PLACEHOLDER = VideoRow(-1, "", null, null, emptyList())
+        val PLACEHOLDER = VideoRow(-1, "", null)
     }
 }
 
@@ -202,7 +247,8 @@ fun MemberVideosScreen(personId: Int) {
     val api = koinInject<Api>()
     val vod = koinInject<KnessetVodSource>()
     val ctx = koinInject<KnessetContext>()
-    val vm = viewModel(key = "videos$personId") { MemberVideosViewModel(personId, api, vod, ctx) }
+    val source = koinInject<VideoLinkSource>()
+    val vm = viewModel(key = "videos$personId") { MemberVideosViewModel(personId, api, vod, ctx, source) }
     val s by vm.state.collectAsStateWithLifecycle()
     val p by vm.pager.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -248,7 +294,7 @@ private fun CommitteeVideos(vm: MemberVideosViewModel, s: MemberVideosState, p: 
     }
     val downloadItems by koinInject<com.chencohensolutions.knesset.data.video.VideoDownloads>().items.collectAsStateWithLifecycle()
     val downloadsDone = downloadItems.filter { it.state == com.chencohensolutions.knesset.data.video.DownloadState.DONE }.map { it.url }.toSet()
-    val rows = p.items.filter { it.sessionId > 0 && (s.query.isBlank() || it.items.any { i -> i.contains(s.query.trim()) }) }
+    val rows = p.items.filter { it.sessionId > 0 && (s.query.isBlank() || s.agendas[it.sessionId].orEmpty().any { i -> i.contains(s.query.trim()) }) }
     when {
         committees.isEmpty() -> EmptyState()
         p.loadingFirst -> LoadingState()
@@ -256,17 +302,23 @@ private fun CommitteeVideos(vm: MemberVideosViewModel, s: MemberVideosState, p: 
         rows.isEmpty() && p.endReached -> EmptyState()
         else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             items(rows, key = { it.sessionId }) { r ->
+                LaunchedEffect(r.sessionId) { vm.checkVideo(r) }
                 ItemRow(
                     title = r.committee,
-                    subtitle = r.firstItem,
+                    subtitle = s.agendas[r.sessionId]?.firstOrNull(),
                     date = r.at?.let(IsraelTime::dateTime),
                     trailing = {
                         val saved = downloadsDone.contains(KnessetVodSource.streamUrl(r.sessionId))
-                        Icon(
-                            if (saved) Icons.Outlined.DownloadDone else Icons.Outlined.PlayCircle,
-                            stringResource(if (saved) Res.string.dl_done else Res.string.play),
-                            tint = if (saved) com.chencohensolutions.knesset.ui.theme.AppTheme.colors.positive else MaterialTheme.colorScheme.primary,
-                        )
+                        val colors = com.chencohensolutions.knesset.ui.theme.AppTheme.colors
+                        when {
+                            saved -> Icon(Icons.Outlined.DownloadDone, stringResource(Res.string.dl_done), tint = colors.positive)
+                            r.sessionId !in s.videos -> {
+                                val checking = stringResource(Res.string.video_checking)
+                                CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = checking }, color = colors.textSecondary, strokeWidth = 2.dp)
+                            }
+                            s.videos[r.sessionId] == VideoAvailability.AVAILABLE -> Icon(Icons.Outlined.PlayCircle, stringResource(Res.string.play), tint = MaterialTheme.colorScheme.primary)
+                            s.videos[r.sessionId] == VideoAvailability.NONE -> Icon(Icons.Outlined.VideocamOff, stringResource(Res.string.no_video), tint = colors.textSecondary)
+                        }
                     },
                     onClick = { play.committee(r.sessionId, r.committee, r.at) },
                 )
@@ -305,9 +357,12 @@ class VideoOpener(
     fun committee(sessionId: Int, title: String, at: Instant?) {
         scope.launch {
             val refs = try { source.forCommitteeSession(sessionId, title, at) } catch (e: KnessetError) { emptyList() }
-            val stream = refs.firstOrNull { it.isStream }
+            val streams = refs.filter { it.isStream }
+            val stream = streams.firstOrNull()
             val page = refs.firstOrNull { !it.isStream }
             when {
+                // The session's own screen lists its parts.
+                streams.size > 1 -> nav.navigate(CommitteeSessionRoute(sessionId))
                 stream != null -> nav.navigate(VideoPlayerRoute(stream.url, title, page?.url))
                 page != null -> opener.open(page.url)
                 else -> snackbar.showSnackbar(noVideo)

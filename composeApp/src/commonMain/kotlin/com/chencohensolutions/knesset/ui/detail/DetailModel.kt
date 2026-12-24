@@ -70,6 +70,17 @@ sealed interface Section {
         override val isEmpty get() = items.isEmpty() && !showWhenEmpty
     }
 
+    /** Videos that are still being looked up while the rest of the screen shows. */
+    data class Videos(
+        override val title: StringResource?,
+        val lookup: VideoLookupState?,
+        /** Player title when there is a single video; several parts, or null here, use the videos' own titles. */
+        val playerTitle: String?,
+        val fallbackPage: String? = null,
+    ) : Section {
+        override val isEmpty get() = lookup == null
+    }
+
     /** Items in named groups, with an optional second grouping the user can switch to. */
     data class Groups(
         override val title: StringResource?,

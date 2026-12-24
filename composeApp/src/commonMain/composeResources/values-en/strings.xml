@@ -231,6 +231,7 @@
     <string name="videos_plenum">Plenum</string>
     <string name="videos_search_items">Search agenda items</string>
     <string name="play">Play</string>
+    <string name="video_checking">Looking for a video…</string>
     <string name="no_video">No video found for this session</string>
     <string name="videos_pick_member">Pick a member to see videos of their committee sessions.</string>
     <string name="videos_plenum_hint">Plenum sittings in which the member voted. A sitting page shows the Knesset Channel videos of that day when found.</string>

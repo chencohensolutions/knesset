@@ -231,6 +231,7 @@
     <string name="videos_plenum">מליאה</string>
     <string name="videos_search_items">חיפוש בנושאי הישיבה</string>
     <string name="play">צפייה</string>
+    <string name="video_checking">בודקים אם יש סרטון…</string>
     <string name="no_video">לא נמצא סרטון לישיבה הזו</string>
     <string name="videos_pick_member">בחרו חבר כנסת כדי לראות סרטוני ישיבות של הוועדות שלו.</string>
     <string name="videos_plenum_hint">ישיבות מליאה שבהן חבר הכנסת הצביע. בדף הישיבה מופיעים סרטוני ערוץ הכנסת של אותו יום, אם נמצאו.</string>

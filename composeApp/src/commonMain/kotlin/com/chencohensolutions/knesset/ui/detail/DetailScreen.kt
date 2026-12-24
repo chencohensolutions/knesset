@@ -190,12 +190,11 @@ private fun LazyListScope.sections(sections: List<Section>) {
 private fun localized(text: String): String = when (text) {
     com.chencohensolutions.knesset.ui.people.VIDEOS_DISCLAIMER_MARKER -> stringResource(Res.string.videos_disclaimer)
     com.chencohensolutions.knesset.ui.people.VIDEOS_COMMITTEES_MARKER -> stringResource(Res.string.videos_open)
-    com.chencohensolutions.knesset.ui.committees.WATCH_MARKER -> stringResource(Res.string.watch)
     else -> text
 }
 
 @Composable
-private fun SectionHeader(title: String?, count: Int?, showAll: Any?) {
+internal fun SectionHeader(title: String?, count: Int?, showAll: Any?) {
     if (title == null && showAll == null) return
     val nav = LocalNav.current
     Row(Modifier.fillMaxWidth().padding(start = Space.l, end = Space.s, top = Space.m), verticalAlignment = Alignment.CenterVertically) {
@@ -249,6 +248,7 @@ private fun SectionCard(section: Section) {
                         }
                     }
                 }
+                is Section.Videos -> VideosBody(section, title)
                 is Section.Groups -> GroupsBody(section, title)
                 is Section.Documents -> {
                     SectionHeader(title, section.docs.size, null)
