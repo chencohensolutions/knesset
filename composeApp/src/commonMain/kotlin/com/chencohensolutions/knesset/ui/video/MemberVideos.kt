@@ -67,6 +67,7 @@ import com.chencohensolutions.knesset.data.video.KnessetVodSource
 import com.chencohensolutions.knesset.data.video.VideoLinkSource
 import com.chencohensolutions.knesset.domain.People
 import com.chencohensolutions.knesset.resources.*
+import com.chencohensolutions.knesset.ui.CommitteeSessionRoute
 import com.chencohensolutions.knesset.ui.LocalNav
 import com.chencohensolutions.knesset.ui.MemberVideosRoute
 import com.chencohensolutions.knesset.ui.SittingRoute
@@ -305,9 +306,12 @@ class VideoOpener(
     fun committee(sessionId: Int, title: String, at: Instant?) {
         scope.launch {
             val refs = try { source.forCommitteeSession(sessionId, title, at) } catch (e: KnessetError) { emptyList() }
-            val stream = refs.firstOrNull { it.isStream }
+            val streams = refs.filter { it.isStream }
+            val stream = streams.firstOrNull()
             val page = refs.firstOrNull { !it.isStream }
             when {
+                // The session's own screen lists its parts.
+                streams.size > 1 -> nav.navigate(CommitteeSessionRoute(sessionId))
                 stream != null -> nav.navigate(VideoPlayerRoute(stream.url, title, page?.url))
                 page != null -> opener.open(page.url)
                 else -> snackbar.showSnackbar(noVideo)

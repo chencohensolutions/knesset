@@ -21,6 +21,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.LocalDate
@@ -38,6 +42,9 @@ data class VideoRef(
     val source: String,
 )
 
+/** What a lookup has found so far; [done] when nothing more will come. */
+data class VideoLookup(val refs: List<VideoRef> = emptyList(), val done: Boolean = false)
+
 /**
  * Where videos come from. Screens only see this interface, so another source (for example a future
  * per-speaker index) can be added without changing them (plan section 8).
@@ -48,12 +55,35 @@ interface VideoLinkSource {
 
     /** Videos of a plenum sitting day, in parts; empty when none is found. */
     suspend fun forPlenumDay(date: LocalDate): List<VideoRef>
+
+    /** As [forCommitteeSession], giving each video as soon as it is found. Ends with a `done` value. */
+    fun committeeVideos(sessionId: Int, title: String, at: Instant?): Flow<VideoLookup> =
+        flow { emit(VideoLookup(forCommitteeSession(sessionId, title, at), done = true)) }
 }
 
-/** All sources in order; each failing source simply contributes nothing. */
+/**
+ * All sources in order; each failing source simply contributes nothing. A committee session is answered by the
+ * first source that has a stream; a web page is offered only when none has.
+ */
 class CompositeVideoLinkSource(private val sources: List<VideoLinkSource>) : VideoLinkSource {
-    override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?) =
-        sources.flatMap { runCatching { it.forCommitteeSession(sessionId, title, at) }.getOrDefault(emptyList()) }
+    override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?): List<VideoRef> =
+        committeeVideos(sessionId, title, at).last().refs
+
+    override fun committeeVideos(sessionId: Int, title: String, at: Instant?): Flow<VideoLookup> = flow {
+        val pages = mutableListOf<VideoRef>()
+        for (source in sources) {
+            var found = emptyList<VideoRef>()
+            source.committeeVideos(sessionId, title, at).catch { }.collect { lookup ->
+                found = lookup.refs
+                val streams = found.filter { it.isStream }
+                if (streams.isNotEmpty() && !lookup.done) emit(VideoLookup(streams))
+            }
+            val streams = found.filter { it.isStream }
+            if (streams.isNotEmpty()) { emit(VideoLookup(streams, done = true)); return@flow }
+            pages += found
+        }
+        emit(VideoLookup(pages, done = true))
+    }
 
     override suspend fun forPlenumDay(date: LocalDate) =
         sources.flatMap { runCatching { it.forPlenumDay(date) }.getOrDefault(emptyList()) }
@@ -72,13 +102,13 @@ class PoliteFetcher(
     /** The body, or null on 404. Cached for [ttl]; negative answers are cached too. */
     suspend fun get(url: String, ttl: kotlin.time.Duration): String? {
         val key = "web:$url"
-        store.get(key)?.let { (body, at) ->
-            if (clock.now().toEpochMilliseconds() - at <= ttl.inWholeMilliseconds) return body.takeIf { it != MISSING }
-        }
-        val body = mutex.withLock {
+        cached(key, ttl)?.let { body -> return body.takeIf { it != MISSING } }
+        return mutex.withLock {
+            // Another caller may have fetched the same page while this one waited.
+            cached(key, ttl)?.let { body -> return@withLock body }
             val wait = last + minIntervalMs - clock.now().toEpochMilliseconds()
             if (wait > 0) delay(wait)
-            try {
+            val body = try {
                 val response = http.get(url) { header(HttpHeaders.Accept, "*/*") }
                 last = clock.now().toEpochMilliseconds()
                 when (response.status.value) {
@@ -93,24 +123,28 @@ class PoliteFetcher(
             } catch (e: Exception) {
                 throw KnessetError.Offline(e)
             }
-        }
-        store.put(key, body, clock.now().toEpochMilliseconds())
-        return body.takeIf { it != MISSING }
+            store.put(key, body, clock.now().toEpochMilliseconds())
+            body
+        }.takeIf { it != MISSING }
     }
+
+    private suspend fun cached(key: String, ttl: kotlin.time.Duration): String? =
+        store.get(key)?.let { (body, at) -> body.takeIf { clock.now().toEpochMilliseconds() - at <= ttl.inWholeMilliseconds } }
 
     private companion object { const val MISSING = "\u0000missing" }
 }
 
 /**
  * Committee sessions on the Knesset's own video server, named by `KNS_CommitteeSession.Id` (verified
- * 2026-11-19: HLS 640x360 for sessions from about 2020 on; older or missing ones answer 404). When there is
- * no stream, the session's page from `KNS_BroadcastCommitteSession` is offered instead.
+ * 2026-11-19: HLS 640x360). It has sessions from 2019 to mid-June 2025; every later one answered 404 on
+ * 2026-12-24, so those are not asked for. When there is no stream, the session's page from
+ * `KNS_BroadcastCommitteSession` is offered instead.
  */
 class KnessetVodSource(private val web: PoliteFetcher, private val api: Api) : VideoLinkSource {
     override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?): List<VideoRef> {
         if (at != null && at > Clock.System.now()) return emptyList()
         val stream = streamUrl(sessionId)
-        val manifest = web.get(stream, 30.days)
+        val manifest = if (at == null || at in RECORDED) web.get(stream, 30.days) else null
         if (manifest != null && manifest.startsWith("#EXTM3U")) return listOf(VideoRef(stream, title, at, isStream = true, source = SOURCE))
         val page = broadcastPages(listOf(sessionId))[sessionId]
         return listOfNotNull(page?.let { VideoRef(it, title, at, isStream = false, source = SOURCE) })
@@ -139,6 +173,9 @@ class KnessetVodSource(private val web: PoliteFetcher, private val api: Api) : V
 
     companion object {
         const val SOURCE = "video.knesset.gov.il"
+
+        /** The dates the server has recordings for, with some margin (the newest one seen is from June 2025). */
+        val RECORDED = Instant.parse("2019-01-01T00:00:00Z")..Instant.parse("2025-07-01T00:00:00Z")
         fun streamUrl(sessionId: Int) = "https://video.knesset.gov.il/KnsVod/_definst_/mp4:archive/CMT/CmtSession_$sessionId.mp4/playlist.m3u8"
     }
 }
@@ -165,7 +202,7 @@ object KnessetTvParser {
 
     fun streamOf(programHtml: String): String? = hls.find(programHtml)?.value
 
-    private fun decode(s: String) = s.replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    internal fun decode(s: String) = s.replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
 }
 
 /**

@@ -15,6 +15,7 @@ import com.chencohensolutions.knesset.data.repo.RecentSearchRepo
 import com.chencohensolutions.knesset.db.KnessetDatabase
 import io.ktor.client.HttpClient
 import com.chencohensolutions.knesset.data.video.CompositeVideoLinkSource
+import com.chencohensolutions.knesset.data.video.KnessetTvCommitteeSource
 import com.chencohensolutions.knesset.data.video.KnessetTvSource
 import com.chencohensolutions.knesset.data.video.KnessetVodSource
 import com.chencohensolutions.knesset.data.video.PoliteFetcher
@@ -41,6 +42,7 @@ val commonModule = module {
     single { LobbyistsAvailability(get()) }
     single { PoliteFetcher(ODataClient.configure(get<HttpClient>(), get<AppInfo>().versionName), get()) }
     single { KnessetVodSource(get(), get()) }
+    single { KnessetTvCommitteeSource(get(), get()) }
     single { KnessetTvSource(get()) }
-    single<VideoLinkSource> { CompositeVideoLinkSource(listOf(get<KnessetVodSource>(), get<KnessetTvSource>())) }
+    single<VideoLinkSource> { CompositeVideoLinkSource(listOf(get<KnessetVodSource>(), get<KnessetTvCommitteeSource>(), get<KnessetTvSource>())) }
 }
