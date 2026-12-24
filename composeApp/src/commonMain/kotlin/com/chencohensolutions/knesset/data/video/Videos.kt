@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.LocalDate
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
@@ -59,6 +60,9 @@ interface VideoLinkSource {
     /** As [forCommitteeSession], giving each video as soon as it is found. Ends with a `done` value. */
     fun committeeVideos(sessionId: Int, title: String, at: Instant?): Flow<VideoLookup> =
         flow { emit(VideoLookup(forCommitteeSession(sessionId, title, at), done = true)) }
+
+    /** As [forPlenumDay], giving each part as soon as it is found. Ends with a `done` value. */
+    fun plenumVideos(date: LocalDate): Flow<VideoLookup> = flow { emit(VideoLookup(forPlenumDay(date), done = true)) }
 
     /** Whether the app can play a video of this session; null when that cannot be told now (no network, for example). */
     suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: Instant?): Boolean? =
@@ -99,8 +103,28 @@ class CompositeVideoLinkSource(private val sources: List<VideoLinkSource>) : Vid
         return if (unknown) null else false
     }
 
-    override suspend fun forPlenumDay(date: LocalDate) =
-        sources.flatMap { runCatching { it.forPlenumDay(date) }.getOrDefault(emptyList()) }
+    override suspend fun forPlenumDay(date: LocalDate): List<VideoRef> = plenumVideos(date).last().refs
+
+    override fun plenumVideos(date: LocalDate): Flow<VideoLookup> = flow {
+        val earlier = mutableListOf<VideoRef>()
+        for (source in sources) {
+            var found = emptyList<VideoRef>()
+            source.plenumVideos(date).catch { }.collect { lookup ->
+                found = lookup.refs
+                if (found.isNotEmpty()) emit(VideoLookup(earlier + found))
+            }
+            earlier += found
+        }
+        emit(VideoLookup(earlier.toList(), done = true))
+    }
+}
+
+/** How long "no video" is believed: an hour while a recording may still be added, else a month. */
+object NoVideoTtl {
+    private val RECENT = 60.days
+
+    fun isRecent(at: Instant?, now: Instant): Boolean = at != null && at > now - RECENT
+    fun forSession(at: Instant?, now: Instant): Duration = if (isRecent(at, now)) 1.hours else 30.days
 }
 
 /** Plain GETs of non-OData pages and manifests: one at a time, at least [minIntervalMs] apart, cached. */
@@ -113,13 +137,20 @@ class PoliteFetcher(
     private val mutex = Mutex()
     private var last = 0L
 
-    /** The body, or null on 404. Cached for [ttl]; negative answers are cached too. */
-    suspend fun get(url: String, ttl: kotlin.time.Duration): String? {
+    /**
+     * The body, or null on 404. Cached for [ttl]. A "no" is cached too, but only for [missingTtl]: a 404, or a page
+     * that is not [usable] yet (a program page before its video is up).
+     */
+    suspend fun get(url: String, ttl: Duration, missingTtl: Duration = ttl, usable: (String) -> Boolean = { true }): String? {
         val key = "web:$url"
-        cached(key, ttl)?.let { body -> return body.takeIf { it != MISSING } }
+        suspend fun cached(): String? = store.get(key)?.let { (body, at) ->
+            val limit = if (body == MISSING || !usable(body)) missingTtl else ttl
+            body.takeIf { clock.now().toEpochMilliseconds() - at <= limit.inWholeMilliseconds }
+        }
+        cached()?.let { body -> return body.takeIf { it != MISSING } }
         return mutex.withLock {
             // Another caller may have fetched the same page while this one waited.
-            cached(key, ttl)?.let { body -> return@withLock body }
+            cached()?.let { body -> return@withLock body }
             val wait = last + minIntervalMs - clock.now().toEpochMilliseconds()
             if (wait > 0) delay(wait)
             val body = try {
@@ -142,9 +173,6 @@ class PoliteFetcher(
         }.takeIf { it != MISSING }
     }
 
-    private suspend fun cached(key: String, ttl: kotlin.time.Duration): String? =
-        store.get(key)?.let { (body, at) -> body.takeIf { clock.now().toEpochMilliseconds() - at <= ttl.inWholeMilliseconds } }
-
     private companion object { const val MISSING = "\u0000missing" }
 }
 
@@ -158,20 +186,20 @@ class KnessetVodSource(private val web: PoliteFetcher, private val api: Api) : V
     override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?): List<VideoRef> {
         if (at != null && at > Clock.System.now()) return emptyList()
         if (hasCommitteeVideo(sessionId, title, at)) return listOf(VideoRef(streamUrl(sessionId), title, at, isStream = true, source = SOURCE))
-        val page = broadcastPages(listOf(sessionId))[sessionId]
+        val page = broadcastPages(listOf(sessionId), if (NoVideoTtl.isRecent(at, Clock.System.now())) Ttl.DETAIL else Ttl.PAST_KNESSET)[sessionId]
         return listOfNotNull(page?.let { VideoRef(it, title, at, isStream = false, source = SOURCE) })
     }
 
     override suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: Instant?): Boolean =
-        (at == null || at in RECORDED) && web.get(streamUrl(sessionId), 30.days)?.startsWith("#EXTM3U") == true
+        (at == null || at in RECORDED) && web.get(streamUrl(sessionId), 30.days, NoVideoTtl.forSession(at, Clock.System.now()))?.startsWith("#EXTM3U") == true
 
     override suspend fun forPlenumDay(date: LocalDate): List<VideoRef> = emptyList()
 
-    /** Broadcast page URLs for sessions, 20 ids per request, cached for 30 days (they do not change). */
-    suspend fun broadcastPages(sessionIds: List<Int>): Map<Int, String> {
+    /** Broadcast page URLs for sessions, 20 ids per request. Old ones do not change; recent ones may be added. */
+    suspend fun broadcastPages(sessionIds: List<Int>, ttl: Ttl = Ttl.PAST_KNESSET): Map<Int, String> {
         val loader = Loader(api, FetchMode.NORMAL)
         return sessionIds.distinct().chunked(20).flatMap { chunk ->
-            loader.list(ODataQuery("KNS_BroadcastCommitteSession").apply { filter(F.anyOf("Id", chunk)); top = chunk.size }, BroadcastCommitteSessionDto.serializer(), Ttl.PAST_KNESSET)
+            loader.list(ODataQuery("KNS_BroadcastCommitteSession").apply { filter(F.anyOf("Id", chunk)); top = chunk.size }, BroadcastCommitteSessionDto.serializer(), ttl)
         }.mapNotNull { b -> Documents.normalizeUrl(b.broadcastUrl)?.let { b.id to it } }.toMap()
     }
 
@@ -225,24 +253,27 @@ object KnessetTvParser {
  * pages robots.txt allows are fetched (`/parliament/` and `/parliament/programs/{id}/`), one at a time,
  * cached, and only when the user opens a sitting. Any failure means "no video found".
  */
-class KnessetTvSource(private val web: PoliteFetcher, private val maxPages: Int = 8) : VideoLinkSource {
+class KnessetTvSource(private val web: PoliteFetcher, private val clock: Clock = Clock.System) : VideoLinkSource {
     override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?): List<VideoRef> = emptyList()
 
-    override suspend fun forPlenumDay(date: LocalDate): List<VideoRef> {
-        val matches = mutableListOf<TvProgram>()
-        for (page in 1..maxPages) {
-            val url = if (page == 1) LISTING else "$LISTING?page=$page"
-            val html = web.get(url, if (page == 1) 1.hours else 12.hours) ?: break
-            val programs = KnessetTvParser.programs(html)
-            if (programs.isEmpty()) break
-            matches += programs.filter { it.date == date }
-            // The listing is newest first: stop once it is past the wanted day.
-            if (programs.mapNotNull { it.date }.minOrNull()?.let { it < date } == true) break
+    override suspend fun forPlenumDay(date: LocalDate): List<VideoRef> = plenumVideos(date).last().refs
+
+    override fun plenumVideos(date: LocalDate): Flow<VideoLookup> = flow {
+        // The site counts pages from 0, so "?page=1" is the second one.
+        val programs = PagesByDate<TvProgram>(dateOf = { it.date }) { n ->
+            web.get(if (n == 0) LISTING else "$LISTING?page=$n", if (n == 0) 1.hours else 12.hours)?.let(KnessetTvParser::programs).orEmpty()
+        }.find(date).distinctBy { it.id }.sortedWith(compareBy({ CommitteeVideoMatch.partOf(it.title) ?: 0 }, { it.id }))
+        val at = IsraelTime.startOfDay(date)
+        val refs = mutableListOf<VideoRef>()
+        for (p in programs) {
+            // One part that cannot be read does not hide the others.
+            val stream = try {
+                web.get("$PROGRAM${p.id}/", 30.days, NoVideoTtl.forSession(at, clock.now())) { KnessetTvParser.streamOf(it) != null }?.let(KnessetTvParser::streamOf)
+            } catch (e: KnessetError) { null } ?: continue
+            refs += VideoRef(stream, p.title, at, isStream = true, source = SOURCE)
+            emit(VideoLookup(refs.toList()))
         }
-        return matches.sortedBy { it.id }.mapNotNull { p ->
-            val stream = web.get("$PROGRAM${p.id}/", 30.days)?.let(KnessetTvParser::streamOf) ?: return@mapNotNull null
-            VideoRef(stream, p.title, IsraelTime.startOfDay(date), isStream = true, source = SOURCE)
-        }
+        emit(VideoLookup(refs.toList(), done = true))
     }
 
     companion object {

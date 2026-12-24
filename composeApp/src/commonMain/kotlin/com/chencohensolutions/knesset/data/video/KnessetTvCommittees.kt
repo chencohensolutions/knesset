@@ -3,6 +3,7 @@ package com.chencohensolutions.knesset.data.video
 import com.chencohensolutions.knesset.core.cache.Ttl
 import com.chencohensolutions.knesset.core.odata.F
 import com.chencohensolutions.knesset.core.odata.IsraelTime
+import com.chencohensolutions.knesset.core.odata.KnessetError
 import com.chencohensolutions.knesset.core.odata.ODataQuery
 import com.chencohensolutions.knesset.data.dto.CommitteeSessionDto
 import com.chencohensolutions.knesset.data.repo.Api
@@ -164,7 +165,9 @@ class KnessetTvCommitteeSource(private val web: PoliteFetcher, private val api: 
     override fun committeeVideos(sessionId: Int, title: String, at: kotlin.time.Instant?): Flow<VideoLookup> = flow {
         val refs = mutableListOf<VideoRef>()
         for (v in match(sessionId, at)) {
-            val stream = web.get(SITE + v.path, 30.days)?.let(KnessetTvParser::streamOf) ?: continue
+            val stream = try {
+                web.get(SITE + v.path, 30.days, NoVideoTtl.forSession(at, clock.now())) { KnessetTvParser.streamOf(it) != null }?.let(KnessetTvParser::streamOf)
+            } catch (e: KnessetError) { null } ?: continue
             refs += VideoRef(stream, v.title, at, isStream = true, source = KnessetTvSource.SOURCE)
             emit(VideoLookup(refs.toList()))
         }

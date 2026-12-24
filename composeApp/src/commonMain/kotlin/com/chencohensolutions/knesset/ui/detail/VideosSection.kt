@@ -50,13 +50,13 @@ internal fun VideosBody(section: Section.Videos, title: String?) {
     LaunchedEffect(lookup) { lookup.run() }
     SectionHeader(title, state.refs.size, null)
     Column(Modifier.padding(horizontal = Space.xs)) {
-        val single = state.refs.size == 1 && state.done
+        val single = section.playerTitle?.takeIf { state.refs.size == 1 && state.done }
         state.refs.forEach { v ->
             if (v.isStream) {
                 ItemRow(
-                    if (single) stringResource(Res.string.watch) else v.title, v.source,
-                    route = VideoPlayerRoute(v.url, if (single) section.playerTitle else v.title, section.fallbackPage),
-                    trailing = { DownloadIconButton(v.url, if (single) section.playerTitle else v.title) },
+                    if (single != null) stringResource(Res.string.watch) else v.title, v.source,
+                    route = VideoPlayerRoute(v.url, single ?: v.title, section.fallbackPage),
+                    trailing = { DownloadIconButton(v.url, single ?: v.title) },
                 )
             } else ItemRow(stringResource(Res.string.open_in_browser), v.source, url = v.url)
         }

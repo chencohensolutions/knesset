@@ -28,7 +28,7 @@ import com.chencohensolutions.knesset.ui.MotionRoute
 import com.chencohensolutions.knesset.ui.QuestionRoute
 import com.chencohensolutions.knesset.ui.SittingRoute
 import com.chencohensolutions.knesset.ui.VoteRoute
-import com.chencohensolutions.knesset.ui.VideoPlayerRoute
+import com.chencohensolutions.knesset.ui.detail.VideoLookupState
 import com.chencohensolutions.knesset.data.video.VideoLinkSource
 import com.chencohensolutions.knesset.ui.components.SectionTabsScreen
 import com.chencohensolutions.knesset.ui.components.rememberDetailVm
@@ -48,7 +48,6 @@ import com.chencohensolutions.knesset.ui.list.Option
 import com.chencohensolutions.knesset.ui.list.SortOption
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.koinInject
 
@@ -237,10 +236,8 @@ suspend fun loadSitting(l: Loader, id: Int, videos: VideoLinkSource): DetailCont
         l.all(ODataQuery("KNS_PlmSessionItem").apply { filter(F.eq("PlenumSessionID", id)); orderBy = "Ordinal,Id" }, PlmSessionItemDto.serializer(), Ttl.DETAIL, max = 1_000)
     }
     val s = l.one("KNS_PlenumSession", id, PlenumSessionDto.serializer(), listOf("KNS_DocumentPlenumSession"))
-    // Knesset Channel videos of the sitting day, matched by date. Any failure, or a slow site, just shows nothing.
-    val videoRefs = s.startDate?.let { start ->
-        withTimeoutOrNull(12_000) { runCatching { videos.forPlenumDay(IsraelTime.local(start).date) }.getOrDefault(emptyList()) }
-    }.orEmpty()
+    // Knesset Channel videos of the sitting day, matched by date and shown part by part as they are found.
+    val lookup = s.startDate?.takeIf { it <= kotlin.time.Clock.System.now() }?.let { VideoLookupState(videos.plenumVideos(IsraelTime.local(it).date)) }
     DetailContent(
         kind = Kind.SITTING, id = id,
         title = s.name ?: "#$id",
@@ -257,7 +254,7 @@ suspend fun loadSitting(l: Loader, id: Int, videos: VideoLinkSource): DetailCont
                 LinkItem(i.name ?: "#${i.itemID}", i.itemTypeDesc, i.itemID?.let { ItemRefs.kindOf(i.itemTypeID)?.route(it) })
             }),
             Section.Links(Res.string.votes, votesAsync.await().map { v -> LinkItem(v.voteTitle ?: "#${v.id}", listOfNotNull(v.voteDateTime?.let(IsraelTime::time), v.voteSubject).joinToString(" · "), VoteRoute(v.id)) }),
-            Section.Links(Res.string.plenum_videos, videoRefs.map { v -> LinkItem(v.title, v.source, VideoPlayerRoute(v.url, v.title)) }),
+            Section.Videos(Res.string.plenum_videos, lookup, playerTitle = null),
             Section.Documents(Res.string.protocols, Documents.prepare(s.documentPlenumSession)),
         ),
     )

@@ -74,8 +74,8 @@ sealed interface Section {
     data class Videos(
         override val title: StringResource?,
         val lookup: VideoLookupState?,
-        /** Player title when there is a single video; several parts use their own titles. */
-        val playerTitle: String,
+        /** Player title when there is a single video; several parts, or null here, use the videos' own titles. */
+        val playerTitle: String?,
         val fallbackPage: String? = null,
     ) : Section {
         override val isEmpty get() = lookup == null

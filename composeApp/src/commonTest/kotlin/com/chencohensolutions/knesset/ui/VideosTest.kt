@@ -8,6 +8,7 @@ import com.chencohensolutions.knesset.data.dto.PersonToPositionDto
 import com.chencohensolutions.knesset.data.video.KnessetTvParser
 import com.chencohensolutions.knesset.data.video.KnessetTvSource
 import com.chencohensolutions.knesset.data.video.KnessetVodSource
+import com.chencohensolutions.knesset.data.video.NoVideoTtl
 import com.chencohensolutions.knesset.data.video.PoliteFetcher
 import com.chencohensolutions.knesset.decodedUrl
 import com.chencohensolutions.knesset.fixture
@@ -21,12 +22,16 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
 class VideosTest {
@@ -151,5 +156,52 @@ class VideosTest {
         val agenda = MemberVideoLogic.agenda(com.chencohensolutions.knesset.data.repo.Loader(api, com.chencohensolutions.knesset.data.repo.FetchMode.NORMAL), (1..25).toList())
         assertEquals(mapOf(7 to listOf("ראשון", "שני"), 8 to listOf("אחר")), agenda, "the failed chunk leaves the rest in place")
         assertEquals(2, asked.size, "20 sessions per request")
+    }
+
+    private fun listing(vararg cards: Pair<Int, String>) = cards.joinToString("\n") { (id, title) -> """<a href="/parliament/programs/$id/"><h2>$title</h2></a>""" }
+
+    @Test
+    fun plenumSearchReadsEveryPageAndShowsPartsAsTheyAreFound() = runTest {
+        val urls = mutableListOf<String>()
+        val engine = MockEngine { req ->
+            val url = req.url.toString(); urls += url
+            when {
+                url == KnessetTvSource.LISTING -> respond(listing(5 to "דיון - 14.12.26 - חלק ב"), HttpStatusCode.OK, html)
+                url.endsWith("?page=1") -> respond(listing(1 to "דיון - 10.12.26 - חלק ג", 3 to "דיון - 10.12.26 - חלק א", 2 to "דיון - 10.12.26 - חלק ב", 9 to "דיון - 09.12.26"), HttpStatusCode.OK, html)
+                url.endsWith("/programs/2/") -> respond("", HttpStatusCode.ServiceUnavailable)
+                url.contains("/programs/") -> respond("https://api.bynetcdn.com/Redirector/knesset/manifest/P${url.filter { it.isDigit() }}/HLS/playlist.m3u8", HttpStatusCode.OK, html)
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val source = KnessetTvSource(PoliteFetcher(HttpClient(engine), MemoryCacheStore(), FakeClock(), minIntervalMs = 0), FakeClock())
+        val steps = source.plenumVideos(LocalDate(2026, 12, 10)).toList()
+        assertEquals(listOf(1, 2, 2), steps.map { it.refs.size }, "each part as it is found; the failed one does not hide the rest")
+        assertEquals(listOf(false, false, true), steps.map { it.done })
+        assertEquals(listOf("דיון - 10.12.26 - חלק א", "דיון - 10.12.26 - חלק ג"), steps.last().refs.map { it.title }, "in part order, not id order")
+        assertTrue(urls.any { it.endsWith("?page=1") }, "?page=1 is the second page and must not be skipped")
+    }
+
+    @Test
+    fun noVideoIsAskedAgainAfterAnHourForRecentSessionsOnly() = runTest {
+        val clock = FakeClock(Instant.parse("2026-12-24T10:00:00Z"))
+        assertEquals(1.hours, NoVideoTtl.forSession(Instant.parse("2026-11-01T10:00:00Z"), clock.now))
+        assertEquals(30.days, NoVideoTtl.forSession(Instant.parse("2026-10-01T10:00:00Z"), clock.now))
+        assertEquals(30.days, NoVideoTtl.forSession(null, clock.now))
+
+        var calls = 0
+        var body: String? = null
+        val web = PoliteFetcher(HttpClient(MockEngine { calls++; body?.let { respond(it, HttpStatusCode.OK, html) } ?: respond("", HttpStatusCode.NotFound) }), MemoryCacheStore(), clock, minIntervalMs = 0)
+        suspend fun ask() = web.get("https://x/", 30.days, 1.hours) { it.contains("video") }
+        assertEquals(null, ask())
+        clock.now += 59.minutes
+        ask(); assertEquals(1, calls, "a 404 is believed for an hour")
+        clock.now += 2.minutes
+        body = "page without a stream"
+        ask(); assertEquals(2, calls)
+        clock.now += 61.minutes
+        body = "page with video"
+        assertEquals("page with video", ask(), "a page without its stream is asked for again too"); assertEquals(3, calls)
+        clock.now += 29.days
+        ask(); assertEquals(3, calls, "a found video is kept for 30 days")
     }
 }
