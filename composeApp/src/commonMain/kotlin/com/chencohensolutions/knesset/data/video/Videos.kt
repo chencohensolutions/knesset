@@ -59,6 +59,10 @@ interface VideoLinkSource {
     /** As [forCommitteeSession], giving each video as soon as it is found. Ends with a `done` value. */
     fun committeeVideos(sessionId: Int, title: String, at: Instant?): Flow<VideoLookup> =
         flow { emit(VideoLookup(forCommitteeSession(sessionId, title, at), done = true)) }
+
+    /** Whether the app can play a video of this session; null when that cannot be told now (no network, for example). */
+    suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: Instant?): Boolean? =
+        forCommitteeSession(sessionId, title, at).any { it.isStream }
 }
 
 /**
@@ -83,6 +87,16 @@ class CompositeVideoLinkSource(private val sources: List<VideoLinkSource>) : Vid
             pages += found
         }
         emit(VideoLookup(pages, done = true))
+    }
+
+    override suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: Instant?): Boolean? {
+        var unknown = false
+        for (source in sources) {
+            val has = try { source.hasCommitteeVideo(sessionId, title, at) } catch (e: KnessetError) { null }
+            if (has == true) return true
+            if (has == null) unknown = true
+        }
+        return if (unknown) null else false
     }
 
     override suspend fun forPlenumDay(date: LocalDate) =
@@ -143,12 +157,13 @@ class PoliteFetcher(
 class KnessetVodSource(private val web: PoliteFetcher, private val api: Api) : VideoLinkSource {
     override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?): List<VideoRef> {
         if (at != null && at > Clock.System.now()) return emptyList()
-        val stream = streamUrl(sessionId)
-        val manifest = if (at == null || at in RECORDED) web.get(stream, 30.days) else null
-        if (manifest != null && manifest.startsWith("#EXTM3U")) return listOf(VideoRef(stream, title, at, isStream = true, source = SOURCE))
+        if (hasCommitteeVideo(sessionId, title, at)) return listOf(VideoRef(streamUrl(sessionId), title, at, isStream = true, source = SOURCE))
         val page = broadcastPages(listOf(sessionId))[sessionId]
         return listOfNotNull(page?.let { VideoRef(it, title, at, isStream = false, source = SOURCE) })
     }
+
+    override suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: Instant?): Boolean =
+        (at == null || at in RECORDED) && web.get(streamUrl(sessionId), 30.days)?.startsWith("#EXTM3U") == true
 
     override suspend fun forPlenumDay(date: LocalDate): List<VideoRef> = emptyList()
 

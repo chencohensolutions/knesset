@@ -179,4 +179,33 @@ class CommitteeVideosTest {
         assertEquals(List(8) { "page" }, List(8) { async { web.get("https://www.knesset.tv/committees/", hour) } }.awaitAll())
         assertEquals(1, calls)
     }
+
+    @Test
+    fun aRowSaysWhetherItsVideoExistsAndAFailureIsNotANo() = runTest {
+        fun source(answer: () -> Boolean) = object : com.chencohensolutions.knesset.data.video.VideoLinkSource {
+            override suspend fun forCommitteeSession(sessionId: Int, title: String, at: Instant?) = emptyList<com.chencohensolutions.knesset.data.video.VideoRef>()
+            override suspend fun forPlenumDay(date: LocalDate) = emptyList<com.chencohensolutions.knesset.data.video.VideoRef>()
+            override suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: Instant?): Boolean? = answer()
+        }
+        val no = source { false }; val yes = source { true }
+        val down = source { throw com.chencohensolutions.knesset.core.odata.KnessetError.Server(503) }
+        suspend fun ask(vararg s: com.chencohensolutions.knesset.data.video.VideoLinkSource) = CompositeVideoLinkSource(s.toList()).hasCommitteeVideo(1, "ועדה", null)
+        assertEquals(true, ask(no, yes))
+        assertEquals(true, ask(down, yes))
+        assertEquals(false, ask(no, no))
+        assertEquals(null, ask(no, down))
+    }
+
+    @Test
+    fun checkingAListReadsTheListingButNoVideoPages() = runTest {
+        val urls = mutableListOf<String>()
+        val engine = MockEngine { req ->
+            val url = req.url.toString(); urls += url
+            respond(fixture(if (url == KnessetTvCommitteeSource.INDEX) "knessettv_committees_index.html" else "knessettv_finance_page0.html"), HttpStatusCode.OK, html)
+        }
+        val api = testApi(clock = clock) { json("""{"value":[{"Id":2248338,"CommitteeID":4290,"StartDate":"2026-12-21T10:00:00+02:00","KNS_Committee":{"Id":4290,"Name":"ועדת הכספים"}}]}""") }
+        val tv = KnessetTvCommitteeSource(PoliteFetcher(HttpClient(engine), MemoryCacheStore(), clock, minIntervalMs = 0), api, clock)
+        assertEquals(true, tv.hasCommitteeVideo(2248338, "ועדת הכספים", null))
+        assertEquals(listOf(KnessetTvCommitteeSource.INDEX, "https://www.knesset.tv/committees/financecommittee/vod/"), urls)
+    }
 }

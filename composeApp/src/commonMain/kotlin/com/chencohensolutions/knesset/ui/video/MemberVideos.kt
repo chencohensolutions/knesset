@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -16,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.DownloadDone
+import androidx.compose.material.icons.outlined.VideocamOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -39,6 +41,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -140,6 +144,9 @@ object MemberVideoLogic {
     const val MAX_COMMITTEES = 20
 }
 
+/** What a row may say about its video. [UNKNOWN] when the check failed: no icon, and tapping still tries. */
+enum class VideoAvailability { AVAILABLE, NONE, UNKNOWN }
+
 data class MemberVideosState(
     val name: String = "",
     val memberships: List<Membership>? = null,
@@ -147,6 +154,8 @@ data class MemberVideosState(
     val query: String = "",
     val error: KnessetError? = null,
     val sittings: List<Pair<Int, String>>? = null,
+    /** Sessions checked so far; a session that is not here is still being checked. */
+    val videos: Map<Int, VideoAvailability> = emptyMap(),
     /** Agenda item names by session, filled in after the sessions show. */
     val agendas: Map<Int, List<String>> = emptyMap(),
 )
@@ -156,6 +165,7 @@ class MemberVideosViewModel(
     private val api: Api,
     private val vod: KnessetVodSource,
     private val ctx: KnessetContext,
+    private val source: VideoLinkSource,
 ) : ViewModel() {
     private val _state = MutableStateFlow(MemberVideosState())
     val state: StateFlow<MemberVideosState> = _state.asStateFlow()
@@ -193,6 +203,18 @@ class MemberVideosViewModel(
         }
     }
 
+    /** Finds out whether a row on screen has a video. Runs in the row, so scrolling past it drops the question. */
+    suspend fun checkVideo(row: VideoRow) {
+        val known = _state.value.videos[row.sessionId]
+        if (known == VideoAvailability.AVAILABLE || known == VideoAvailability.NONE) return
+        val found = when (source.hasCommitteeVideo(row.sessionId, row.committee, row.at)) {
+            true -> VideoAvailability.AVAILABLE
+            false -> VideoAvailability.NONE
+            null -> VideoAvailability.UNKNOWN
+        }
+        _state.update { it.copy(videos = it.videos + (row.sessionId to found)) }
+    }
+
     fun setCommittee(id: Int?) { _state.update { it.copy(committee = id) }; pager.refresh() }
     fun setQuery(q: String) = _state.update { it.copy(query = q) }
 
@@ -225,7 +247,8 @@ fun MemberVideosScreen(personId: Int) {
     val api = koinInject<Api>()
     val vod = koinInject<KnessetVodSource>()
     val ctx = koinInject<KnessetContext>()
-    val vm = viewModel(key = "videos$personId") { MemberVideosViewModel(personId, api, vod, ctx) }
+    val source = koinInject<VideoLinkSource>()
+    val vm = viewModel(key = "videos$personId") { MemberVideosViewModel(personId, api, vod, ctx, source) }
     val s by vm.state.collectAsStateWithLifecycle()
     val p by vm.pager.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -279,17 +302,23 @@ private fun CommitteeVideos(vm: MemberVideosViewModel, s: MemberVideosState, p: 
         rows.isEmpty() && p.endReached -> EmptyState()
         else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             items(rows, key = { it.sessionId }) { r ->
+                LaunchedEffect(r.sessionId) { vm.checkVideo(r) }
                 ItemRow(
                     title = r.committee,
                     subtitle = s.agendas[r.sessionId]?.firstOrNull(),
                     date = r.at?.let(IsraelTime::dateTime),
                     trailing = {
                         val saved = downloadsDone.contains(KnessetVodSource.streamUrl(r.sessionId))
-                        Icon(
-                            if (saved) Icons.Outlined.DownloadDone else Icons.Outlined.PlayCircle,
-                            stringResource(if (saved) Res.string.dl_done else Res.string.play),
-                            tint = if (saved) com.chencohensolutions.knesset.ui.theme.AppTheme.colors.positive else MaterialTheme.colorScheme.primary,
-                        )
+                        val colors = com.chencohensolutions.knesset.ui.theme.AppTheme.colors
+                        when {
+                            saved -> Icon(Icons.Outlined.DownloadDone, stringResource(Res.string.dl_done), tint = colors.positive)
+                            r.sessionId !in s.videos -> {
+                                val checking = stringResource(Res.string.video_checking)
+                                CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = checking }, color = colors.textSecondary, strokeWidth = 2.dp)
+                            }
+                            s.videos[r.sessionId] == VideoAvailability.AVAILABLE -> Icon(Icons.Outlined.PlayCircle, stringResource(Res.string.play), tint = MaterialTheme.colorScheme.primary)
+                            s.videos[r.sessionId] == VideoAvailability.NONE -> Icon(Icons.Outlined.VideocamOff, stringResource(Res.string.no_video), tint = colors.textSecondary)
+                        }
                     },
                     onClick = { play.committee(r.sessionId, r.committee, r.at) },
                 )

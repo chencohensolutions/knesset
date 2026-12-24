@@ -158,6 +158,9 @@ class KnessetTvCommitteeSource(private val web: PoliteFetcher, private val api: 
     override suspend fun forCommitteeSession(sessionId: Int, title: String, at: kotlin.time.Instant?): List<VideoRef> =
         committeeVideos(sessionId, title, at).last().refs
 
+    /** From the listing alone, so a list of sessions does not open a page per video. */
+    override suspend fun hasCommitteeVideo(sessionId: Int, title: String, at: kotlin.time.Instant?): Boolean = match(sessionId, at).isNotEmpty()
+
     override fun committeeVideos(sessionId: Int, title: String, at: kotlin.time.Instant?): Flow<VideoLookup> = flow {
         val refs = mutableListOf<VideoRef>()
         for (v in match(sessionId, at)) {
