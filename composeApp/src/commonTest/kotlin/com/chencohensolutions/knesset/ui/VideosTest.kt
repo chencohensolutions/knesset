@@ -135,4 +135,21 @@ class VideosTest {
         assertEquals(20, Regex("CommitteeID eq").findAll(MemberVideoLogic.sessionFilter(many, now)!!).count(), "or chain capped at 20")
         assertEquals(null, MemberVideoLogic.sessionFilter(emptyList(), now))
     }
+
+    @Test
+    fun memberSessionsAreAskedForWithoutTheirAgendaWhichIsFetchedOnItsOwn() = runTest {
+        val url = com.chencohensolutions.knesset.decodePercent(MemberVideoLogic.sessionQuery("CommitteeID eq 4290", 100, 200).toUrl())
+        assertFalse(url.contains("KNS_CmtSessionItem"), "expanding the agenda takes the server over 20 s: $url")
+        assertTrue(url.contains("KNS_Committee(") && url.contains("CommitteeID eq 4290") && url.contains("200"), url)
+
+        val asked = mutableListOf<String>()
+        val api = testApi { req ->
+            asked += req.decodedUrl()
+            if (req.decodedUrl().contains("CommitteeSessionID eq 21")) json("", HttpStatusCode.InternalServerError)
+            else json("""{"value":[{"Id":1,"CommitteeSessionID":7,"Name":"ראשון","Ordinal":1},{"Id":3,"CommitteeSessionID":8,"Name":"אחר","Ordinal":1},{"Id":2,"CommitteeSessionID":7,"Name":"שני","Ordinal":2}]}""")
+        }
+        val agenda = MemberVideoLogic.agenda(com.chencohensolutions.knesset.data.repo.Loader(api, com.chencohensolutions.knesset.data.repo.FetchMode.NORMAL), (1..25).toList())
+        assertEquals(mapOf(7 to listOf("ראשון", "שני"), 8 to listOf("אחר")), agenda, "the failed chunk leaves the rest in place")
+        assertEquals(2, asked.size, "20 sessions per request")
+    }
 }
